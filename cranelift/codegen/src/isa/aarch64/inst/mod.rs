@@ -1066,6 +1066,11 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_early_def(start);
             collector.reg_use(end);
         }
+        Inst::StackLimitJump { .. } => {
+            // Only generated in the prologue, after register allocation, using
+            // fixed scratch registers that aren't visible to regalloc.
+            unreachable!("only generated after register allocation")
+        }
         Inst::InterruptPoll {
             dst,
             load_ptr,
@@ -3183,6 +3188,10 @@ impl Inst {
             &Inst::SequencePoint {} => {
                 format!("sequence_point")
             }
+            &Inst::StackLimitJump { limit, ref handler } => {
+                let limit = pretty_print_reg(limit);
+                format!("subs xzr, sp, {limit}, UXTX ; b.hs $ok ; b {handler:?} ; $ok:")
+            }
             &Inst::StackProbeLoop { start, end, step } => {
                 let start = pretty_print_reg(start.to_reg());
                 let end = pretty_print_reg(end);
@@ -3242,13 +3251,11 @@ pub enum LabelUse {
     /// relocation. This has the same 4KiB-alignment requirement as
     /// `AdrpPage21`, with which it is paired.
     AddLo12,
-    /// Low 12 bits of the label's address, divided by the access size, in the
-    /// 12-bit immediate of a load or store (unsigned offset), bits 21:10.
-    /// Equivalent to the `R_AARCH64_LDST64_ABS_LO12_NC` and
-    /// `R_AARCH64_LDST128_ABS_LO12_NC` relocations. This has the same
-    /// 4KiB-alignment requirement as `AdrpPage21`, with which it is paired.
+    /// Equivalent to `R_AARCH64_LDST64_ABS_LO12_NC` or
+    /// `R_AARCH64_LDST128_ABS_LO12_NC`, depending on the access size. This has
+    /// the same 4KiB-alignment requirement as `AdrpPage21`.
     LdstLo12 {
-        /// log2 of the access size in bytes.
+        /// The log2 of the access size in bytes.
         shift: u8,
     },
 }
@@ -3440,15 +3447,6 @@ impl MachInstLabelUse for LabelUse {
             (Reloc::Aarch64AddAbsLo12Nc, 0) => Some(LabelUse::AddLo12),
             (Reloc::Aarch64Ldst64AbsLo12Nc, 0) => Some(LabelUse::LdstLo12 { shift: 3 }),
             (Reloc::Aarch64Ldst128AbsLo12Nc, 0) => Some(LabelUse::LdstLo12 { shift: 4 }),
-            _ => None,
-        }
-    }
-
-    fn to_reloc(self) -> Option<(Reloc, Addend)> {
-        match self {
-            LabelUse::AdrpPage21 => Some((Reloc::Aarch64AdrPrelPgHi21, 0)),
-            LabelUse::LdstLo12 { shift: 3 } => Some((Reloc::Aarch64Ldst64AbsLo12Nc, 0)),
-            LabelUse::LdstLo12 { shift: 4 } => Some((Reloc::Aarch64Ldst128AbsLo12Nc, 0)),
             _ => None,
         }
     }

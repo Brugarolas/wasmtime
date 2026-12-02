@@ -139,6 +139,7 @@ pub(super) unsafe fn raise_preexisting_trap(store: &mut dyn VMStore) {
 /// propagate the exception to their wasm caller, but component host functions
 /// and intrinsics are a component boundary which exceptions cannot cross, so
 /// there the exception is instead turned into a trap.
+#[inline]
 pub fn catch_unwind_and_record_trap<R>(
     store: &mut dyn VMStore,
     uncaught_exception: UncaughtException,
@@ -148,7 +149,7 @@ where
     R: HostResult,
 {
     // Wasm has called out to the host.
-    store.store_opaque_mut().on_wasm_to_host_transition();
+    store.on_wasm_to_host_transition();
 
     // Invoke the closure `f`, optionally catching unwinds depending on `R`. The
     // return value is always provided and if unwind information is provided
@@ -534,6 +535,39 @@ where
         #[cfg(all(feature = "std", panic = "unwind"))]
         Err(UnwindReason::Panic(panic)) => std::panic::resume_unwind(panic),
     }
+}
+
+/// The error with which this thread's innermost activation is about to unwind,
+/// as the host will see it, without its context; `None` if no error is pending
+/// or the host panicked.
+///
+/// Record/replay trampolines record this as the outcome of the failed call
+/// that raises it.
+#[cfg(feature = "rr")]
+pub(crate) fn pending_unwind_error() -> Option<Error> {
+    tls::with(|state| {
+        let state = state?;
+        let unwind = state.unwind.take();
+        let error = match &unwind {
+            Some(UnwindReason::Trap(Ok(trap))) => Some(match &trap.reason {
+                TrapReason::User(error) => match error.downcast_ref::<crate::Trap>() {
+                    Some(trap) => Error::from(*trap),
+                    None => format_err!("{}", error.root_cause()),
+                },
+                TrapReason::Jit {
+                    trap: wasmtime_environ::CompiledTrap::Normal(trap),
+                    ..
+                } => Error::from(*trap),
+                TrapReason::Jit { trap, .. } => format_err!("{trap:?} in compiled code"),
+            }),
+            Some(UnwindReason::Trap(Err(oom))) => Some(Error::from(*oom)),
+            #[cfg(all(feature = "std", panic = "unwind"))]
+            Some(UnwindReason::Panic(_)) => None,
+            None => None,
+        };
+        state.unwind.set(unwind);
+        error
+    })
 }
 
 // Module to hide visibility of the `CallThreadState::prev` field and force

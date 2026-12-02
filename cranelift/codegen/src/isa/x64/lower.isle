@@ -1661,6 +1661,13 @@
 
 ;;;; Rules for `fneg` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+;; Negating an absolute value sets the sign bit and preserves all other bits.
+(rule 1 (lower (fneg $F32 (fabs $F32 x)))
+      (x64_orps x (xmm_new (imm $F32 0x80000000))))
+
+(rule 1 (lower (fneg $F64 (fabs $F64 x)))
+      (x64_orpd x (xmm_new (imm $F64 0x8000000000000000))))
+
 (rule (lower (fneg $F32 x))
       (x64_xorps x (xmm_new (imm $F32 0x80000000))))
 
@@ -3712,7 +3719,7 @@
 
 (rule (lower (atomic_cas (and (fits_in_64 ty) (ty_int _)) (little_or_native_endian flags) address expected replacement))
       (x64_cmpxchg ty expected replacement (to_amode flags address (zero_offset))))
-(rule 1 (lower (atomic_cas $I128 (mem_flags_data flags) address expected replacement))
+(rule 1 (lower (atomic_cas $I128 (little_or_native_endian flags) address expected replacement))
         (if-let true (has_cmpxchg16b))
         (x64_cmpxchg16b expected replacement (to_amode flags address (zero_offset))))
 
