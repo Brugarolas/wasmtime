@@ -629,7 +629,7 @@ where
                     || !state.high_priority.is_empty()
                     || !state.low_priority.is_empty()
                 {
-                    state.ready_for_concurrent_call_waker = Some(cx.waker().clone());
+                    state.idle_waker = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
             }
@@ -642,7 +642,7 @@ where
             } else {
                 store
                     .concurrent_state_mut_without_forcing_current_thread()
-                    .ready_for_concurrent_call_waker = Some(cx.waker().clone());
+                    .backpressure_waker = Some(cx.waker().clone());
                 Poll::Pending
             }
         })
@@ -1074,11 +1074,7 @@ fn handle_guest_call(store: &mut dyn VMStore, call: GuestCall) -> Result<()> {
                             "event for {:?} on {set:?} no longer present; waiting again",
                             call.thread
                         );
-                        return instance.wait_with_callback(
-                            store.store_opaque_mut(),
-                            call.thread,
-                            set,
-                        );
+                        return instance.wait_with_callback(&mut **store, call.thread, set);
                     }
                     // When a thread yields it doesn't wait on a set and the
                     // event to be delivered isn't stored anywhere, and this is
@@ -1386,6 +1382,13 @@ impl<T> StoreContextMut<'_, T> {
     ) -> Result<R> {
         debug_assert!(self.0.concurrency_support());
         self.0.check_event_loop_not_running()?;
+
+        // Deferred host tasks are generally not expected when running an event
+        // loop itself. This only happens in odd situations like manually
+        // calling `poll` in a sync host function, but nevertheless just put
+        // things into a defined state for the event loop itself.
+        self.0.concurrent_state_mut()?.materialize_host_task()?;
+
         let token = StoreToken::new(self.as_context_mut());
 
         struct Dropper<'a, T: 'static, V> {
@@ -1479,7 +1482,9 @@ impl<T> StoreContextMut<'_, T> {
             };
             let mut next = match reset.futures.as_mut() {
                 Some(f) => pin!(f.next()),
-                None => bail_bug!("concurrent state missing futures field"),
+                // The futures are taken out while the store is being torn
+                // down, at which point it can no longer be entered.
+                None => bail!(Trap::CannotEnterComponent),
             };
 
             enum PollResult<R> {
@@ -1555,7 +1560,7 @@ impl<T> StoreContextMut<'_, T> {
                     }));
                 }
 
-                if let Some(waker) = state.ready_for_concurrent_call_waker.take() {
+                if let Some(waker) = state.idle_waker.take() {
                     waker.wake();
                 }
 
@@ -1791,12 +1796,41 @@ impl<T> StoreContextMut<'_, T> {
                         // yielded to.
                         state.take_next_switch_item()?;
 
-                        let state = self.0.instance_state(instance).concurrent_state();
-
-                        state.pending.insert(call.thread, call.kind);
+                        // Per the spec (`Task.enter_implicit_thread`), getting
+                        // in line only forces a task to suspend once; after
+                        // that, its own backpressure check decides when it
+                        // runs. If that check already passes (e.g. for a
+                        // stackful task, which doesn't need the exclusive
+                        // lock, queued behind one that does), nothing would
+                        // re-examine `pending` for it, so requeue it at high
+                        // priority instead, which is where `partition_pending`
+                        // puts the calls it releases. This happens at most
+                        // once per call, and only after the call has already
+                        // been dispatched from where it was first queued (low
+                        // priority, for host-initiated calls), so it doesn't
+                        // let new host calls starve yielding tasks.
+                        //
+                        // Note that `was_pending` is now set, so `is_ready`
+                        // doesn't depend on `pending_start_count` here.
+                        let requeue = increment && call.is_ready(self.0)?;
 
                         if increment {
-                            state.pending_start_count += 1;
+                            self.0
+                                .instance_state(instance)
+                                .concurrent_state()
+                                .pending_start_count += 1;
+                        }
+
+                        if requeue {
+                            self.0
+                                .concurrent_state_mut()?
+                                .push_high_priority(WorkItem::GuestCall { instance, call });
+                        } else {
+                            self.0
+                                .instance_state(instance)
+                                .concurrent_state()
+                                .pending
+                                .insert(call.thread, call.kind);
                         }
                     }
                 }
@@ -2452,8 +2486,7 @@ impl StoreOpaque {
     /// Iterate over `InstanceState::pending`, moving any ready items into the
     /// "high priority" work item queue.
     ///
-    /// Also, notify `ConcurrentState::ready_for_concurrent_call_waker` if
-    /// present.
+    /// Also, notify `ConcurrentState::backpressure_waker` if present.
     ///
     /// See `GuestCall::is_ready` for details.
     fn partition_pending(&mut self, instance: RuntimeInstance) -> Result<()> {
@@ -2475,11 +2508,7 @@ impl StoreOpaque {
         }
 
         if any_ready {
-            if let Some(waker) = self
-                .concurrent_state_mut()?
-                .ready_for_concurrent_call_waker
-                .take()
-            {
+            if let Some(waker) = self.concurrent_state_mut()?.backpressure_waker.take() {
                 waker.wake();
             }
         }
@@ -3089,7 +3118,7 @@ impl Instance {
         store.set_thread(old_thread)?;
         log::trace!("callback-lifted call: restored {old_thread:?} as current thread");
 
-        let store = store.store_opaque_mut();
+        let store = &mut **store;
         let (code, set) = unpack_callback_code(code);
 
         log::trace!("received callback code from {guest_thread:?}: {code} (set: {set})");
@@ -6267,7 +6296,13 @@ pub struct ConcurrentState {
     /// not-concurrently-callable to concurrently-callable.
     ///
     /// Used in the implementation of `Accessor::poll_ready_for_concurrent_call`.
-    ready_for_concurrent_call_waker: Option<Waker>,
+    backpressure_waker: Option<Waker>,
+
+    /// Single waker to notify when the store goes idle (i.e. has no queued work
+    /// items).
+    ///
+    /// Used in the implementation of `Accessor::poll_ready_for_concurrent_call`.
+    idle_waker: Option<Waker>,
 
     /// Whether the `StoreContextMut::poll_until` event loop is running.
     event_loop_running: bool,
@@ -6298,7 +6333,8 @@ impl Default for ConcurrentState {
             global_error_context_ref_counts: BTreeMap::new(),
             interesting_tasks: 0,
             interesting_tasks_empty_waker: None,
-            ready_for_concurrent_call_waker: None,
+            backpressure_waker: None,
+            idle_waker: None,
             event_loop_running: false,
             saved_next_switch_items: Vec::new(),
             #[cfg(feature = "task-group-hook")]
@@ -6345,7 +6381,8 @@ impl ConcurrentState {
             global_error_context_ref_counts: _,
             interesting_tasks: _,
             interesting_tasks_empty_waker: _,
-            ready_for_concurrent_call_waker: _,
+            idle_waker: _,
+            backpressure_waker: _,
             event_loop_running: _,
             #[cfg(feature = "task-group-hook")]
                 task_group_hook: _,
@@ -6456,7 +6493,8 @@ impl ConcurrentState {
             global_error_context_ref_counts: _,
             interesting_tasks: _,
             interesting_tasks_empty_waker: _,
-            ready_for_concurrent_call_waker: _,
+            idle_waker: _,
+            backpressure_waker: _,
             event_loop_running: _,
             #[cfg(feature = "task-group-hook")]
                 task_group_hook: _,
